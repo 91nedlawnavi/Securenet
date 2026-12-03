@@ -19,8 +19,8 @@ NM_RESOLV = Path("/run/NetworkManager/resolv.conf")
 TOR_RESOLV = Path("/run/net-protect-tor-resolv.conf")
 
 
-def run(args, timeout=20, input_text=None):
-    return subprocess.run(args, input=input_text, capture_output=True, text=True, timeout=timeout)
+def run(args, timeout=20, input_text=None, *, check=False):
+    return subprocess.run(args, input=input_text, capture_output=True, text=True, timeout=timeout, check=check)
 
 
 def active_vpn():
@@ -59,10 +59,12 @@ def current_mac(dev="wlan0"):
 
 
 def randomize_hostname(force=False):
-    current = run(["hostname"]).stdout.strip()
+    current = run(["hostname"], check=force).stdout.strip()
     if force or current.lower() in ("kali", "localhost", ""):
         new_host = "DESKTOP-" + secrets.token_hex(4).upper()[:7]
-        run(["hostnamectl", "set-hostname", new_host])
+        while new_host.lower() == current.lower():
+            new_host = "DESKTOP-" + secrets.token_hex(4).upper()[:7]
+        run(["hostnamectl", "set-hostname", new_host], check=force)
         hosts = Path("/etc/hosts")
         if hosts.exists():
             text = hosts.read_text()
@@ -73,9 +75,9 @@ def randomize_hostname(force=False):
     return current
 
 
-def harden_wifi_profiles(reconnect_if_needed=False):
-    """Apply MAC randomization, stable-privacy IPv6, and DHCP hostname suppression to Wi-Fi profiles."""
-    res = run(["nmcli", "-t", "-f", "UUID,TYPE,DEVICE", "connection", "show"])
+def harden_wifi_profiles(reconnect_if_needed=False, *, rotate_mac=False):
+    """Apply Wi-Fi privacy settings and reconnect when requested."""
+    res = run(["nmcli", "-t", "-f", "UUID,TYPE,DEVICE", "connection", "show"], check=rotate_mac)
     active_wifi_uuid = None
     for line in res.stdout.splitlines():
         parts = line.split(":")
@@ -91,14 +93,32 @@ def harden_wifi_profiles(reconnect_if_needed=False):
                 "ipv4.dhcp-send-hostname", "no",
                 "ipv6.dhcp-send-hostname", "no",
                 "ipv4.dhcp-client-id", "mac",
-            ])
+            ], check=rotate_mac)
             if device == "wlan0":
                 active_wifi_uuid = uuid
-    if reconnect_if_needed and active_wifi_uuid and wifi_eui64_leak():
+
+    if active_wifi_uuid is None:
+        if rotate_mac:
+            print("No active Wi-Fi connection on wlan0. MAC randomization applies at the next connection.")
+        return
+
+    if rotate_mac:
+        previous_mac = current_mac()
+        print("Reconnecting Wi-Fi to get a new MAC address...", flush=True)
+        run(["nmcli", "--wait", "10", "device", "disconnect", "wlan0"], 15, check=True)
+    elif reconnect_if_needed and wifi_eui64_leak():
         print("Cycling Wi-Fi connection to replace hardware MAC & eliminate EUI-64 leak...", flush=True)
         run(["nmcli", "--wait", "10", "connection", "down", active_wifi_uuid], 15)
         time.sleep(1)
-        run(["nmcli", "--wait", "25", "connection", "up", active_wifi_uuid], 30)
+    else:
+        return
+
+    run(["nmcli", "--wait", "25", "connection", "up", "uuid", active_wifi_uuid, "ifname", "wlan0"], 30, check=rotate_mac)
+    if rotate_mac:
+        new_mac = current_mac()
+        if new_mac in (previous_mac, "unknown"):
+            raise RuntimeError("Could not verify a fresh MAC address on wlan0 after reconnecting.")
+        print(f"Wi-Fi MAC (wlan0): {new_mac}")
 
 
 def restore_nm_resolv():
@@ -287,10 +307,10 @@ def off(keep_stealth=False):
 
 
 def stealth():
-    new_host = randomize_hostname(force=False)
-    harden_wifi_profiles(reconnect_if_needed=True)
+    new_host = randomize_hostname(force=True)
+    harden_wifi_profiles(rotate_mac=True)
     off(keep_stealth=True)
-    print(f"Stealth identity active (hostname: {new_host}, wlan0 MAC: {current_mac('wlan0')}).")
+    print(f"Local hostname: {new_host}")
 
 
 def on():
@@ -465,7 +485,7 @@ def main():
     action = parse_action(sys.argv[1:])
     if not action:
         print("Usage:")
-        print("  securenet mode 1    Mode 1: Direct Wi-Fi with MAC randomization and inbound filtering")
+        print("  securenet mode 1    Mode 1: Direct Wi-Fi with a fresh hostname, Wi-Fi MAC, and inbound filtering")
         print("  securenet mode 2    Mode 2: Homelab WireGuard full-tunnel VPN (requires homelab online)")
         print("  securenet mode 3    Mode 3: Tor routing for TCP and DNS with Tailscale off")
         print("  securenet browser   Launch a browser using the local Tor service")

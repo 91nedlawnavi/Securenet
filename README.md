@@ -4,14 +4,16 @@ SecureNet is a Kali Linux command-line tool for switching between direct Wi-Fi, 
 
 | Command | What it does |
 | --- | --- |
-| `securenet mode 1` | Uses the Wi-Fi network's internet connection directly. Enables MAC randomization in Wi-Fi profiles, suppresses DHCP hostnames, and filters unsolicited inbound traffic. |
+| `securenet mode 1` | Uses the Wi-Fi network's internet connection directly. Generates a new local hostname and briefly reconnects active Wi-Fi on `wlan0` with a fresh MAC address each time you select it. Suppresses DHCP hostnames and filters unsolicited inbound traffic. |
 | `securenet mode 2` | Routes IPv4 internet traffic and system DNS through the homelab WireGuard tunnel. In the Tailscale setup, WireGuard reaches the homelab over the tailnet. Homelab Unbound forwards DNS over TLS. |
 | `securenet mode 3` | Brings down the homelab VPN, stops Tailscale, and configures nftables to send new eligible TCP connections and DNS queries through local Tor. The guard filters other traffic. |
 | `securenet status` | Shows the current mode, service status, system DNS, and available firewall counters. |
 | `securenet test` | Runs live connectivity and routing checks for the active mode. |
 | `securenet off` | Brings down the VPN, removes the SecureNet firewall guard, and restores NetworkManager's resolver. |
 
-`securenet browser` starts a browser using the local Tor service. It prefers an existing Tor Browser installation and can fall back to Chromium with a temporary profile. The live checks cover selected traffic only. Some failed VPN and Tor activations fall back to mode 1, which uses direct Wi-Fi. Close active network applications before switching if you need them to establish new connections under the new mode.
+Mode 1 rotates local identifiers. Websites still see your public IP and can recognize your browser or signed-in account. Wi-Fi profiles use a random MAC when they next connect if `wlan0` is disconnected when you select mode 1.
+
+`securenet browser` starts a browser using the local Tor service. It prefers an existing Tor Browser installation and can fall back to Chromium with a temporary profile. The live checks cover selected traffic only. Some failed VPN and Tor activations fall back to direct Wi-Fi with inbound filtering. Close active network applications before switching if you need them to establish new connections under the new mode.
 
 ## Deployment
 
