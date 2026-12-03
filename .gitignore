@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+
+# WireGuard, local credentials, and machine-specific settings
+/client/*
+!/client/net-protect.conf.example
+/tools/server-peer.json
+*.key
+*.pem
+*.nmconnection
+.env
+.env.*
+/qrcode.png
+
+# Local diagnostics and reports
+/*-result.json
+/*-validation.json
+/current-network-check.json
+/final-client-state.json
+/AUDIT-*.md
+*.pcap
+*.pcapng
