@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Own only Net-Protect's rules; leave Docker, Tailscale, and host policy intact."""
+import fcntl
 import subprocess
 import sys
 
@@ -10,7 +11,10 @@ TAG = ["-m", "comment", "--comment", "net-protect"]
 
 
 def command(args, check=True):
-    return subprocess.run([IPTABLES, "-w", "5"] + args, check=check, capture_output=True, text=True)
+    result = subprocess.run([IPTABLES, "-w", "5"] + args, capture_output=True, text=True)
+    if check and result.returncode:
+        raise SystemExit(result.stderr.strip() or f"iptables exited with code {result.returncode}")
+    return result
 
 
 def ensure(table, chain, rule, insert=False):
@@ -30,6 +34,8 @@ jumps = [
 
 if len(sys.argv) != 2 or sys.argv[1] not in ("up", "down"):
     raise SystemExit("Usage: net-protect-firewall up|down")
+lock = open("/run/net-protect-server-firewall.lock", "a")
+fcntl.flock(lock, fcntl.LOCK_EX)
 if sys.argv[1] == "up":
     for chain in [IN, FORWARD]:
         if command(["-S", chain], False).returncode:

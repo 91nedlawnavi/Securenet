@@ -1,11 +1,14 @@
 #!/usr/bin/python3
 """Switch between direct Wi-Fi, homelab WireGuard, and Tor on Kali Linux."""
+import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
-import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,11 +19,28 @@ GUARD = Path("/usr/local/sbin/net-protect-guard")
 NM_STEALTH_CONF = Path("/etc/NetworkManager/conf.d/95-net-protect-stealth.conf")
 RESOLV_CONF = Path("/etc/resolv.conf")
 NM_RESOLV = Path("/run/NetworkManager/resolv.conf")
-TOR_RESOLV = Path("/run/net-protect-tor-resolv.conf")
+TOR_DNS_CONF = Path("/run/NetworkManager/conf.d/95-net-protect-tor-dns.conf")
+SETTINGS = Path("/etc/net-protect/client.json")
+MODE_LOCK = Path("/run/net-protect-mode.lock")
+TOR_HOST = "check.torproject.org"
+TOR_VERIFY_SECONDS = 120
+STOPPED_STATES = {"inactive", "failed", "unknown"}
+WIFI_PRIVACY = {
+    "802-11-wireless.cloned-mac-address": "random",
+    "ipv6.addr-gen-mode": "stable-privacy",
+    "ipv6.ip6-privacy": "2",
+    "ipv4.dhcp-send-hostname": "no",
+    "ipv6.dhcp-send-hostname": "no",
+    "ipv4.dhcp-client-id": "mac",
+}
 
 
-def run(args, timeout=20, input_text=None, *, check=False):
-    return subprocess.run(args, input=input_text, capture_output=True, text=True, timeout=timeout, check=check)
+def run(args, timeout=20, *, check=False):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if check and result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise RuntimeError(f"{' '.join(args)}: {detail}")
+    return result
 
 
 def active_vpn():
@@ -28,114 +48,142 @@ def active_vpn():
 
 
 def guard_mode():
-    if not GUARD.exists():
-        return "off"
     res = run([str(GUARD), "mode"])
     mode = res.stdout.strip()
-    return mode if mode in ("vpn", "tor", "stealth") else "off"
+    if (res.returncode == 0 and mode in ("vpn", "tor", "stealth")) or (mode == "off" and res.returncode in (0, 1)):
+        return mode
+    raise RuntimeError(res.stderr.strip() or "Could not read SecureNet firewall mode.")
 
 
-def guarded():
-    return guard_mode() != "off"
+def service_state(unit):
+    result = run(["systemctl", "is-active", unit])
+    state = result.stdout.strip()
+    if state in STOPPED_STATES or state in ("active", "activating", "reloading", "deactivating", "refreshing", "maintenance"):
+        return state
+    raise RuntimeError(result.stderr.strip() or f"Could not read the state of {unit}.")
 
 
-def tailscale_active():
-    return run(["systemctl", "is-active", "--quiet", "tailscaled"]).returncode == 0
+def wifi_profiles():
+    result = run(["nmcli", "-t", "-f", "UUID,TYPE,DEVICE", "connection", "show"], check=True)
+    profiles = []
+    for line in result.stdout.splitlines():
+        uuid, kind, device = line.split(":", 2)
+        if kind == "802-11-wireless":
+            profiles.append((uuid, device))
+    return profiles
 
 
-def tor_active():
-    return run(["systemctl", "is-active", "--quiet", "tor@default"]).returncode == 0
+def wifi_eui64_leak(device):
+    rows = json.loads(run(["ip", "-j", "-6", "addr", "show", "dev", device], check=True).stdout)
+    return any(ipaddress.IPv6Address(addr["local"]).packed[11:13] == b"\xff\xfe"
+               for row in rows for addr in row["addr_info"])
 
 
-def wifi_eui64_leak():
-    """Check if wlan0 IPv6 link-local address embeds the factory MAC via EUI-64 (ff:fe)."""
-    res = run(["ip", "-6", "-br", "addr", "show", "dev", "wlan0"])
-    return "ff:fe" in res.stdout.lower()
-
-
-def current_mac(dev="wlan0"):
+def current_mac(dev):
     path = Path("/sys/class/net") / dev / "address"
     return path.read_text().strip() if path.exists() else "unknown"
 
 
 def randomize_hostname(force=False):
-    current = run(["hostname"], check=force).stdout.strip()
+    current = run(["hostname"], check=True).stdout.strip()
     if force or current.lower() in ("kali", "localhost", ""):
         new_host = "DESKTOP-" + secrets.token_hex(4).upper()[:7]
         while new_host.lower() == current.lower():
             new_host = "DESKTOP-" + secrets.token_hex(4).upper()[:7]
-        run(["hostnamectl", "set-hostname", new_host], check=force)
+        run(["hostnamectl", "set-hostname", new_host], check=True)
         hosts = Path("/etc/hosts")
         if hosts.exists():
             text = hosts.read_text()
-            updated = re.sub(r"(?m)^(127\.0\.1\.1\s+).*$", rf"\g<1>{new_host}", text)
+            updated = re.sub(r"(?m)^(127\.0\.1\.1[ \t]+)\S+", rf"\g<1>{new_host}", text)
             if updated != text:
                 hosts.write_text(updated)
         return new_host
     return current
 
 
+def wifi_profile_settings(profiles):
+    if not profiles:
+        return {}
+    fields = ",".join(("connection.uuid", *WIFI_PRIVACY))
+    targets = [arg for uuid, _ in profiles for arg in ("uuid", uuid)]
+    result = run(["nmcli", "-t", "-m", "multiline", "-f", fields, "connection", "show", *targets], check=True)
+    saved = {}
+    for section in result.stdout.split("\n\n"):
+        properties = dict(line.split(":", 1) for line in section.splitlines() if ":" in line)
+        uuid = properties.pop("connection.uuid", None)
+        if uuid is not None:
+            saved[uuid] = properties
+    return saved
+
+
 def harden_wifi_profiles(reconnect_if_needed=False, *, rotate_mac=False):
     """Apply Wi-Fi privacy settings and reconnect when requested."""
-    res = run(["nmcli", "-t", "-f", "UUID,TYPE,DEVICE", "connection", "show"], check=rotate_mac)
-    active_wifi_uuid = None
-    for line in res.stdout.splitlines():
-        parts = line.split(":")
-        if len(parts) < 3:
+    profiles = wifi_profiles()
+    active = [(uuid, dev) for uuid, dev in profiles if dev]
+    saved = wifi_profile_settings(profiles)
+    for uuid, _ in profiles:
+        properties = saved.get(uuid, {})
+        changes = []
+        for field, want in WIFI_PRIVACY.items():
+            value = properties.get(field)
+            if field.endswith(".dhcp-send-hostname") and value in ("0", "false"):
+                value = "no"
+            if value != want:
+                changes.extend((field, want))
+        if changes:
+            run(["nmcli", "connection", "modify", "uuid", uuid, *changes], check=True)
+    if rotate_mac and not active:
+        print("No active Wi-Fi profile. MAC rotation applies on the next connection.")
+    for uuid, dev in active:
+        if not rotate_mac and not (reconnect_if_needed and wifi_eui64_leak(dev)):
             continue
-        uuid, ctype, device = parts[0], parts[1], parts[2]
-        if ctype == "802-11-wireless":
-            run([
-                "nmcli", "connection", "modify", uuid,
-                "802-11-wireless.cloned-mac-address", "random",
-                "ipv6.addr-gen-mode", "stable-privacy",
-                "ipv6.ip6-privacy", "2",
-                "ipv4.dhcp-send-hostname", "no",
-                "ipv6.dhcp-send-hostname", "no",
-                "ipv4.dhcp-client-id", "mac",
-            ], check=rotate_mac)
-            if device == "wlan0":
-                active_wifi_uuid = uuid
+        previous_mac = current_mac(dev)
+        print(f"Reconnecting {dev} with its Wi-Fi privacy settings...", flush=True)
+        disconnect = ["nmcli", "--wait", "10", "device", "disconnect", dev]
+        activate = ["nmcli", "--wait", "30", "connection", "up", "uuid", uuid, "ifname", dev]
+        if not rotate_mac:
+            run(disconnect, 15, check=True)
+        run(activate, 35, check=True)
+        new_mac = current_mac(dev)
+        if rotate_mac and new_mac == previous_mac:
+            # Retry with an explicit disconnect if NM kept the current activation.
+            run(disconnect, 15, check=True)
+            run(activate, 35, check=True)
+            new_mac = current_mac(dev)
+        if rotate_mac and new_mac in (previous_mac, "unknown"):
+            raise RuntimeError(f"Could not verify a fresh MAC address on {dev}.")
+        print(f"Wi-Fi MAC ({dev}): {new_mac}")
 
-    if active_wifi_uuid is None:
-        if rotate_mac:
-            print("No active Wi-Fi connection on wlan0. MAC randomization applies at the next connection.")
-        return
 
-    if rotate_mac:
-        previous_mac = current_mac()
-        print("Reconnecting Wi-Fi to get a new MAC address...", flush=True)
-        run(["nmcli", "--wait", "10", "device", "disconnect", "wlan0"], 15, check=True)
-    elif reconnect_if_needed and wifi_eui64_leak():
-        print("Cycling Wi-Fi connection to replace hardware MAC & eliminate EUI-64 leak...", flush=True)
-        run(["nmcli", "--wait", "10", "connection", "down", active_wifi_uuid], 15)
-        time.sleep(1)
+def set_resolver(*, tor_dns):
+    """Let NetworkManager publish resolv.conf. A Tor DNS override lasts only until reboot."""
+    if tor_dns:
+        TOR_DNS_CONF.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=TOR_DNS_CONF.parent) as directory:
+            config = Path(directory) / "tor-dns.conf"
+            config.write_text("[global-dns-domain-*]\nservers=127.0.0.1\n")
+            config.replace(TOR_DNS_CONF)
     else:
-        return
-
-    run(["nmcli", "--wait", "25", "connection", "up", "uuid", active_wifi_uuid, "ifname", "wlan0"], 30, check=rotate_mac)
-    if rotate_mac:
-        new_mac = current_mac()
-        if new_mac in (previous_mac, "unknown"):
-            raise RuntimeError("Could not verify a fresh MAC address on wlan0 after reconnecting.")
-        print(f"Wi-Fi MAC (wlan0): {new_mac}")
-
-
-def restore_nm_resolv():
-    if RESOLV_CONF.is_symlink() and str(RESOLV_CONF.readlink()) == str(NM_RESOLV):
-        return
-    if RESOLV_CONF.exists() or RESOLV_CONF.is_symlink():
-        RESOLV_CONF.unlink()
-    RESOLV_CONF.symlink_to(NM_RESOLV)
-    run(["nmcli", "general", "reload", "dns-rc"])
+        TOR_DNS_CONF.unlink(missing_ok=True)
+    if not RESOLV_CONF.is_symlink() or RESOLV_CONF.readlink() != NM_RESOLV:
+        with tempfile.TemporaryDirectory(dir=RESOLV_CONF.parent) as directory:
+            link = Path(directory) / "resolv.conf"
+            link.symlink_to(NM_RESOLV)
+            link.replace(RESOLV_CONF)
+    run(["nmcli", "general", "reload", "conf,dns-rc"], check=True)
+    if tor_dns:
+        deadline = time.monotonic() + 5
+        while nameservers() != ["127.0.0.1"]:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("NetworkManager did not publish the Tor resolver.")
+            time.sleep(0.1)
 
 
-def set_tor_resolv():
-    TOR_RESOLV.write_text("# Managed by Net-Protect Burner Mode (Tor DNSPort)\nnameserver 127.0.0.1\n")
-    TOR_RESOLV.chmod(0o644)
-    if RESOLV_CONF.exists() or RESOLV_CONF.is_symlink():
-        RESOLV_CONF.unlink()
-    RESOLV_CONF.symlink_to(TOR_RESOLV)
+def nameservers():
+    if not RESOLV_CONF.exists():
+        return []
+    entries = (line.split() for line in RESOLV_CONF.read_text().splitlines())
+    return [parts[1] for parts in entries if len(parts) >= 2 and parts[0] == "nameserver"]
 
 
 def handshake_age():
@@ -151,7 +199,8 @@ def route_device(address):
     result = run(["ip", "-j", "-4", "route", "get", address])
     if result.returncode:
         return None
-    return json.loads(result.stdout)[0].get("dev")
+    routes = json.loads(result.stdout)
+    return routes[0].get("dev") if routes else None
 
 
 def nft_counters():
@@ -180,13 +229,14 @@ def status():
     print("Active mode:", labels.get(mode, mode))
     print("Traffic guard:", f"armed ({mode})" if mode != "off" else "off")
     print("System hostname:", run(["hostname"]).stdout.strip())
-    print("Wi-Fi MAC (wlan0):", current_mac("wlan0"))
-    print("IPv6 EUI-64 MAC leak:", "DETECTED (run 'securenet mode 1' or 'securenet mode 3')" if wifi_eui64_leak() else "eliminated")
-    print("Tailscale daemon:", "active" if tailscale_active() else "stopped (isolated from tailnet)")
-    print("Tor daemon (tor@default):", "active" if tor_active() else "inactive")
+    for _, device in wifi_profiles():
+        if device:
+            print(f"Wi-Fi MAC ({device}):", current_mac(device))
+            print(f"EUI-64 pattern ({device}):", "detected" if wifi_eui64_leak(device) else "absent")
+    print("Tailscale daemon:", service_state("tailscaled"))
+    print("Tor daemon (tor@default):", service_state("tor@default"))
     print("VPN interface:", "present" if active_vpn() else "off")
-    nameservers = [line.split()[1] for line in RESOLV_CONF.read_text().splitlines() if line.startswith("nameserver ")] if RESOLV_CONF.exists() else []
-    print("System DNS:", ", ".join(nameservers) if nameservers else "none")
+    print("System DNS:", ", ".join(nameservers()) or "none")
     counters = nft_counters()
     if counters:
         print(
@@ -199,79 +249,145 @@ def status():
         print("Internet route:", route_device("1.1.1.1"))
 
 
+def report(checks):
+    for label, success in checks.items():
+        print(("PASS: " if success else "FAIL: ") + label, flush=True)
+    return all(checks.values())
+
+
+def dns_answers(host, timeout=4, tries=2):
+    result = run(["dig", "-r", f"+time={timeout}", f"+tries={tries}", "+short", host, "A"], timeout * tries + 2)
+    addresses = []
+    if result.returncode == 0:
+        for line in result.stdout.splitlines():
+            try:
+                addresses.append(str(ipaddress.IPv4Address(line.strip())))
+            except ValueError:
+                continue  # dig may also include a CNAME.
+    return addresses
+
+
+def https(url, seconds, *options):
+    # Ignore curlrc and proxy environment so this measures the system network path.
+    return run(["curl", "-q", "-4", "--noproxy", "*", "--fail", "--silent", "--show-error",
+                "--max-time", str(seconds), *options, url], seconds + 1)
+
+
+def check_ipv4_https():
+    result = https("https://one.one.one.one/cdn-cgi/trace", 12, "--resolve", "one.one.one.one:443:1.1.1.1")
+    if result.returncode:
+        print(result.stderr.strip(), file=sys.stderr)
+        return False
+    for line in result.stdout.splitlines():
+        if line.startswith("ip="):
+            try:
+                address = ipaddress.IPv4Address(line[3:].strip())
+            except ValueError:
+                break
+            print("Observed internet IPv4:", address)
+            return True
+    return False
+
+
 def verify_vpn():
     if not active_vpn():
-        print("FAIL: VPN is off.", file=sys.stderr)
-        return False
-    dns = run(["dig", "+time=3", "+tries=1", "@10.42.0.1", "example.com", "A"], 6)
+        return report({"WireGuard interface is present": False})
     age = handshake_age()
-    nameservers = [line.split()[1] for line in RESOLV_CONF.read_text().splitlines() if line.startswith("nameserver ")]
-    checks = {
-        "recent WireGuard handshake": age is not None and age <= 180,
+    if not report({
+        "recent WireGuard handshake": age is not None and 0 <= age <= 180,
         "public IPv4 routes through WireGuard": route_device("1.1.1.1") == IFACE,
         "homelab DNS routes through WireGuard": route_device("10.42.0.1") == IFACE,
-        "only homelab DNS is configured": nameservers == ["10.42.0.1"],
+        "only homelab DNS is configured": nameservers() == ["10.42.0.1"],
         "traffic guard is armed (vpn)": guard_mode() == "vpn",
-        "DNS response through tunnel": dns.returncode == 0 and "status: NOERROR" in dns.stdout and "ANSWER: 0" not in dns.stdout,
-    }
-    response = run(["curl", "-4", "--fail", "--silent", "--show-error", "--max-time", "10", "--resolve", "one.one.one.one:443:1.1.1.1", "https://one.one.one.one/cdn-cgi/trace"], 13)
-    observed = re.search(r"(?m)^ip=(.+)$", response.stdout)
-    checks["HTTPS works through the guarded tunnel"] = response.returncode == 0 and observed is not None
-    for label, success in checks.items():
-        print(("PASS: " if success else "FAIL: ") + label)
-    if observed:
-        print("Observed internet IPv4:", observed.group(1))
-    return all(checks.values())
+    }):
+        return False
+    return report({"system DNS answers through the tunnel": bool(dns_answers("example.com")),
+                   "HTTPS works through the guarded tunnel": check_ipv4_https()})
 
 
-def verify_tor():
-    dns = run(["dig", "+time=5", "+tries=2", "check.torproject.org", "A"], 12)
-    udp_bypass = run(["ping", "-4", "-c", "1", "-W", "2", "1.1.1.1"], 4)
-    tor_check = run(["curl", "-4", "--fail", "--silent", "--show-error", "--max-time", "20", "https://check.torproject.org/api/ip"], 25)
-    is_tor = False
-    exit_ip = None
-    if tor_check.returncode == 0:
+def tor_exit_ip(seconds):
+    result = https(f"https://{TOR_HOST}/api/ip", seconds)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"curl exited with status {result.returncode}")
+    try:
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict) or not isinstance(data.get("IP"), str) or type(data.get("IsTor")) is not bool:
+            raise ValueError
+        address = ipaddress.ip_address(data["IP"])
+    except ValueError:
+        raise ValueError("Tor Project returned an invalid verification response.") from None
+    if not data["IsTor"]:
+        raise ValueError("Tor Project did not recognize the HTTPS connection as a Tor exit.")
+    return address
+
+
+def verify_tor(*, wait=False):
+    if not report({
+        "traffic guard is armed (tor)": guard_mode() == "tor",
+        "Tor service is active": service_state("tor@default") in ("active", "reloading"),
+        "Tailscale is stopped": service_state("tailscaled") in STOPPED_STATES,
+        "homelab WireGuard tunnel is down": not active_vpn(),
+        "system resolver uses local Tor DNS": nameservers() == ["127.0.0.1"],
+        "local hostname is set": run(["hostname"], check=True).stdout.strip().lower() not in ("", "kali", "localhost"),
+        "active Wi-Fi addresses pass the EUI-64 check": not any(wifi_eui64_leak(dev) for _, dev in wifi_profiles() if dev),
+    }):
+        return False
+
+    # Require evidence from our own guard. A silent remote host also makes ping fail.
+    before = nft_counters().get("blocked_output", 0)
+    ping = run(["ping", "-4", "-c", "1", "-W", "1", "192.0.2.1"], 3)
+    after_ping = nft_counters().get("blocked_output", 0)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         try:
-            payload = json.loads(tor_check.stdout)
-            is_tor = bool(payload.get("IsTor"))
-            exit_ip = payload.get("IP")
-        except ValueError:
+            probe.sendto(b"test", ("192.0.2.1", 9))
+        except PermissionError:
             pass
-    checks = {
-        "tor@default daemon is active": tor_active(),
-        "Tailscale is stopped (no home/account link)": not tailscale_active(),
-        "homelab WireGuard tunnel is off": not active_vpn(),
-        "traffic guard is armed (tor kill-switch)": guard_mode() == "tor",
-        "hostname is disguised (not 'kali')": run(["hostname"]).stdout.strip().lower() != "kali",
-        "IPv6 EUI-64 hardware MAC leak eliminated": not wifi_eui64_leak(),
-        "DNS resolves anonymously through Tor DNSPort": dns.returncode == 0 and "status: NOERROR" in dns.stdout and "ANSWER: 0" not in dns.stdout,
-        "non-Tor ICMP/UDP traffic is blocked by kill-switch": udp_bypass.returncode != 0,
-        "HTTPS exits anonymously through Tor network": is_tor and bool(exit_ip),
-    }
-    for label, success in checks.items():
-        print(("PASS: " if success else "FAIL: ") + label)
-    if exit_ip:
-        print("Observed anonymous Tor Exit IP:", exit_ip)
-    return all(checks.values())
+    if not report({"direct ICMP blocked": ping.returncode != 0 and after_ping > before,
+                   "direct UDP blocked": nft_counters().get("blocked_output", 0) > after_ping}):
+        return False
+
+    return verify_tor_path(wait=wait)
+
+
+def verify_tor_path(*, wait):
+    deadline = time.monotonic() + (TOR_VERIFY_SECONDS if wait else 65)
+    last_error = None
+    while (remaining := int(deadline - time.monotonic())) >= 1:
+        try:
+            if not dns_answers(TOR_HOST, min(5, remaining), tries=1):
+                raise ValueError(f"Tor DNS returned no IPv4 answer for {TOR_HOST}.")
+            seconds = min(65, int(deadline - time.monotonic()))
+            if seconds < 1:
+                break
+            address = tor_exit_ip(seconds)
+        except (ValueError, subprocess.TimeoutExpired) as error:
+            detail = str(error)
+        else:
+            report({"system DNS returned an IPv4 answer": True, "HTTPS uses a verified Tor exit": True})
+            print("Observed Tor exit IP:", address)
+            return True
+        # curl includes elapsed milliseconds in otherwise identical errors.
+        error_kind = re.sub(r"after \d+ (?:ms|milliseconds)", "", detail)
+        if error_kind != last_error:
+            print(f"Tor verification: {detail}", file=sys.stderr, flush=True)
+            last_error = error_kind
+        if not wait:
+            break
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
+    return False
 
 
 def verify_stealth():
-    dns = run(["dig", "+time=4", "+tries=1", "example.com", "A"], 6)
-    https = run(["curl", "-4", "--fail", "--silent", "--show-error", "--max-time", "10", "https://one.one.one.one/cdn-cgi/trace"], 13)
-    observed = re.search(r"(?m)^ip=(.+)$", https.stdout)
-    checks = {
-        "traffic guard is armed (stealth inbound black-hole)": guard_mode() == "stealth",
-        "hostname is disguised (not 'kali')": run(["hostname"]).stdout.strip().lower() != "kali",
-        "IPv6 EUI-64 hardware MAC leak eliminated": not wifi_eui64_leak(),
-        "NetworkManager stealth config installed": NM_STEALTH_CONF.exists(),
-        "normal DNS resolution works": dns.returncode == 0 and "status: NOERROR" in dns.stdout,
-        "raw HTTPS internet connectivity works": https.returncode == 0 and observed is not None,
-    }
-    for label, success in checks.items():
-        print(("PASS: " if success else "FAIL: ") + label)
-    if observed:
-        print("Observed raw Wi-Fi egress IPv4:", observed.group(1))
-    return all(checks.values())
+    route = route_device("1.1.1.1")
+    return report({
+        "traffic guard is armed (stealth)": guard_mode() == "stealth",
+        "IPv4 has a direct route": bool(route) and route not in (IFACE, "tailscale0") and not active_vpn(),
+        "local hostname is set": run(["hostname"], check=True).stdout.strip().lower() not in ("", "kali", "localhost"),
+        "active Wi-Fi addresses pass the EUI-64 check": not any(wifi_eui64_leak(dev) for _, dev in wifi_profiles() if dev),
+        "NetworkManager privacy settings are installed": NM_STEALTH_CONF.exists(),
+        "system DNS returned an IPv4 answer": bool(dns_answers("example.com")),
+        "direct HTTPS works": check_ipv4_https(),
+    })
 
 
 def verify():
@@ -286,177 +402,165 @@ def verify():
     return False
 
 
-def off(keep_stealth=False):
-    """Tear down VPN/Tor tunnels and always release or downgrade the traffic guard."""
+def disconnect_vpn():
+    if active_vpn():
+        result = run(["nmcli", "--wait", "15", "connection", "down", IFACE], 20)
+        # NM can acknowledge deactivation before the kernel removes the link.
+        deadline = time.monotonic() + 5
+        while active_vpn():
+            if time.monotonic() >= deadline:
+                raise RuntimeError(result.stderr.strip() or f"{IFACE} is still up.")
+            time.sleep(0.1)
+
+
+def off():
     errors = []
-    try:
-        if active_vpn():
-            result = run(["nmcli", "--wait", "15", "connection", "down", IFACE])
-            if result.returncode:
-                errors.append(result.stderr.strip())
-    finally:
-        restore_nm_resolv()
-        target = "stealth" if keep_stealth else "off"
-        subprocess.run([str(GUARD), target], check=True)
+    for change in (disconnect_vpn, lambda: set_resolver(tor_dns=False), lambda: run([str(GUARD), "off"], check=True)):
+        try:
+            change()
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            errors.append(str(error))
     if errors:
-        print("Note while bringing down VPN interface:", "; ".join(errors), file=sys.stderr)
-    if keep_stealth:
-        print("Mode 1 active: Inbound LAN black-hole & Wi-Fi hardware stealth enabled; raw outbound internet restored.")
-    else:
-        print("Protection off. Normal network DNS and outbound traffic restored.")
+        raise RuntimeError("Incomplete teardown: " + " / ".join(errors))
+    print("Protection off. NetworkManager DNS and direct outbound traffic restored.")
 
 
 def stealth():
     new_host = randomize_hostname(force=True)
     harden_wifi_profiles(rotate_mac=True)
-    off(keep_stealth=True)
-    print(f"Local hostname: {new_host}")
+    disconnect_vpn()
+    set_resolver(tor_dns=False)
+    run([str(GUARD), "stealth"], check=True)
+    print(f"Mode 1 active. Local hostname: {new_host}.")
 
 
-def on():
-    randomize_hostname(force=False)
-    harden_wifi_profiles(reconnect_if_needed=False)
-    restore_nm_resolv()
-    if not tailscale_active():
-        run(["systemctl", "start", "tailscaled"])
-    if active_vpn():
-        subprocess.run([str(GUARD), "on"], check=True)
-        if not verify_vpn():
-            raise RuntimeError("VPN verification failed. Guard remains armed; use 'securenet stealth' or 'securenet off' to exit.")
-        return
-    subprocess.run([str(GUARD), "on"], check=True)
+def uses_tailnet():
+    if not SETTINGS.exists():
+        return False
+    settings = json.loads(SETTINGS.read_text())
+    if "uses_tailscale" in settings:
+        return settings["uses_tailscale"]
+    # Installed profiles from before uses_tailscale was recorded.
+    host = settings.get("endpoint", "").rpartition(":")[0].strip("[]").lower()
     try:
-        result = run(["nmcli", "--wait", "20", "connection", "up", IFACE], 25)
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip())
-        deadline = time.monotonic() + 18
-        while handshake_age() is None and time.monotonic() < deadline:
-            run(["ping", "-c", "1", "-W", "1", "10.42.0.1"], 3)
-            time.sleep(1)
-        if not verify_vpn():
-            raise RuntimeError("The homelab tunnel did not pass connection checks (is the homelab online?).")
-    except Exception:
-        off(keep_stealth=True)
-        raise
-    print("Verified Mode 2: IPv4 internet and system DNS use the homelab tunnel. Public IPv6 and inbound scans are blocked.")
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host.rstrip(".").endswith(".ts.net")
+    return address in ipaddress.ip_network("100.64.0.0/10") or address in ipaddress.ip_network("fd7a:115c:a1e0::/48")
 
 
-def tor():
-    # 1. Cut any link to homelab & Tailscale
-    if active_vpn():
-        run(["nmcli", "--wait", "15", "connection", "down", IFACE])
-    if tailscale_active():
-        run(["systemctl", "stop", "tailscaled"])
-    # 2. Disguise hostname & Wi-Fi hardware identifiers
-    new_host = randomize_hostname(force=False)
+def start_tailnet():
+    run(["systemctl", "start", "tailscaled"], 30, check=True)
+    deadline = time.monotonic() + 25
+    while True:
+        result = run(["tailscale", "status", "--json"], 5)
+        state = json.loads(result.stdout).get("BackendState") if result.stdout.strip() else None
+        if state == "Running":
+            return
+        detail = state or result.stderr.strip() or "unknown state"
+        if state in ("NeedsLogin", "NeedsMachineAuth", "Stopped") or time.monotonic() >= deadline:
+            raise RuntimeError(f"WireGuard needs the Tailscale peer, but Tailscale reports {detail}.")
+        time.sleep(1)
+
+
+def activate_vpn():
+    randomize_hostname()
+    harden_wifi_profiles()
+    set_resolver(tor_dns=False)
+    if uses_tailnet():
+        start_tailnet()
+    if not active_vpn():
+        run(["nmcli", "--wait", "30", "connection", "up", IFACE], 35, check=True)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        age = handshake_age()
+        if age is not None and 0 <= age <= 180:
+            break
+        run(["ping", "-I", IFACE, "-c", "1", "-W", "1", "10.42.0.1"], 3)
+        time.sleep(1)
+    if not verify_vpn():
+        raise RuntimeError("The homelab VPN failed verification.")
+    print("Verified Mode 2. IPv4 and system DNS use the homelab tunnel.")
+
+
+def activate_tor():
+    disconnect_vpn()
+    if service_state("tailscaled") not in STOPPED_STATES:
+        run(["systemctl", "stop", "tailscaled"], 30, check=True)
+    randomize_hostname()
     harden_wifi_profiles(reconnect_if_needed=True)
-    # 3. Ensure the installed Tor service is running.
-    restore_nm_resolv()
-    if not tor_active():
-        run(["systemctl", "reset-failed", "tor@default.service", "tor.service"])
-        restart = run(["systemctl", "restart", "tor@default.service"], 25)
-        if restart.returncode != 0:
-            raise RuntimeError("Failed to start tor@default.service: " + restart.stderr.strip())
-    # 4. Arm the fail-closed Tor transparent proxy + DNS guard
+    set_resolver(tor_dns=True)
+    if service_state("tor@default") not in ("active", "reloading"):
+        run(["systemctl", "reset-failed", "tor@default.service"])
+        run(["systemctl", "start", "tor@default.service"], 45, check=True)
+    print(f"Checking Tor DNS and HTTPS (up to {TOR_VERIFY_SECONDS}s for a circuit)...", flush=True)
+    if not verify_tor(wait=True):
+        raise RuntimeError("Mode 3 failed verification.")
+    print("Verified Mode 3. System DNS and HTTPS passed the Tor checks.")
+
+
+def activate_guarded(mode):
+    run([str(GUARD), mode], check=True)
     try:
-        set_tor_resolv()
-        subprocess.run([str(GUARD), "tor"], check=True)
-        print(f"Verifying Tor circuit (disguised as {new_host}, MAC {current_mac('wlan0')})...", flush=True)
-        deadline = time.monotonic() + 90
-        verified = False
-        while time.monotonic() < deadline:
-            dns_probe = run(["dig", "+time=4", "+tries=1", "check.torproject.org", "A"], 6)
-            if dns_probe.returncode == 0 and "status: NOERROR" in dns_probe.stdout and "ANSWER: 0" not in dns_probe.stdout:
-                if verify_tor():
-                    verified = True
-                    break
-            time.sleep(2)
-        if not verified:
-            raise RuntimeError("Tor did not finish bootstrapping or pass verification within 90s.")
-    except Exception:
-        off(keep_stealth=True)
-        raise
-    print("Verified Mode 3 (Burner/Tor): Tailscale off, hardware identity disguised, DNS and HTTPS passed the Tor checks.")
-
-
-def is_tor_mode_active():
-    if os.geteuid() == 0:
-        return guard_mode() == "tor"
-    return RESOLV_CONF.is_symlink() and RESOLV_CONF.readlink() == TOR_RESOLV and tor_active()
-
-
-def launch_burner_browser(url="https://check.torproject.org"):
-    """Launch Tor Browser (configured to use system Tor 127.0.0.1:9050 without re-connecting)
-    or fall back to an ephemeral, anti-fingerprinted Chromium session.
-    """
-    if not is_tor_mode_active():
-        print("Mode 3 (Tor) is not active yet; enabling 'securenet mode 3' first...", flush=True)
-        if os.geteuid() != 0:
-            subprocess.run(["sudo", str(Path(__file__).resolve()), "mode", "3"], check=True)
+        if mode == "tor":
+            activate_tor()
         else:
-            tor()
-    # Always run the browser as the unprivileged desktop user, never root
-    if os.geteuid() == 0 and os.environ.get("SUDO_USER"):
-        user = os.environ["SUDO_USER"]
-        uid = int(os.environ.get("SUDO_UID", "1000"))
-        env = os.environ.copy()
-        env["HOME"] = f"/home/{user}"
-        env.setdefault("DISPLAY", ":0")
-        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
-        os.execve(
-            "/usr/bin/sudo",
-            ["sudo", "-u", user, "-E", sys.executable, str(Path(__file__).resolve()), "browser", url],
-            env,
-        )
+            activate_vpn()
+    except (Exception, KeyboardInterrupt) as error:
+        raise RuntimeError(f"{error or 'Interrupted.'} The {mode} guard remains armed. "
+                           "Use 'securenet test' to recheck or 'securenet off' for direct connectivity.") from error
+
+
+def launch_browser(url):
+    if url.startswith("-"):
+        raise ValueError("Expected a browser URL.")
+    if os.geteuid() == 0:
+        user = pwd.getpwnam(os.environ.get("SUDO_USER") or "root")
+        if user.pw_uid == 0:
+            raise RuntimeError("Launch 'securenet browser' as the desktop user.")
+        with MODE_LOCK.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            activate_guarded("tor")
+        os.initgroups(user.pw_name, user.pw_gid)
+        os.setgid(user.pw_gid)
+        os.setuid(user.pw_uid)
+        os.environ.update(HOME=user.pw_dir, USER=user.pw_name, LOGNAME=user.pw_name,
+                          XDG_RUNTIME_DIR=f"/run/user/{user.pw_uid}")
+    else:
+        # Check the actual firewall and transparent path immediately before launch.
+        subprocess.run(["sudo", "--", str(Path(__file__).resolve()), "mode", "3"], check=True)
     tb_base = Path.home() / ".local/share/torbrowser/tbb/x86_64/tor-browser/Browser"
     tb_start = tb_base / "start-tor-browser"
     if tb_start.exists():
-        user_js = tb_base / "TorBrowser/Data/Browser/profile.default/user.js"
-        user_js.parent.mkdir(parents=True, exist_ok=True)
-        user_js.write_text(
-            '// Configured by Net-Protect to use Kali system Tor (127.0.0.1:9050)\n'
-            'user_pref("extensions.torlauncher.start_tor", false);\n'
-            'user_pref("extensions.torlauncher.prompt_at_startup", false);\n'
-            'user_pref("extensions.torlauncher.socks_port_use_ipc", false);\n'
-            'user_pref("network.proxy.socks", "127.0.0.1");\n'
-            'user_pref("network.proxy.socks_port", 9050);\n'
-            'user_pref("network.proxy.socks_remote_dns", true);\n'
-            'user_pref("network.proxy.type", 1);\n'
-        )
         env = os.environ.copy()
         env["TOR_PROVIDER"] = "none"
         env["TOR_SKIP_LAUNCH"] = "1"
         env["TOR_SOCKS_HOST"] = "127.0.0.1"
         env["TOR_SOCKS_PORT"] = "9050"
         print("Launching Tor Browser directly over Mode 3 system Tor (skipping duplicate Tor connect)...", flush=True)
-        subprocess.run([str(tb_start), "--detach", url], env=env, check=False)
+        subprocess.run([str(tb_start), "--detach", url], env=env, check=True)
         return
-    profile_dir = tempfile.mkdtemp(prefix="np-burner-chromium-")
-    cmd = [
-        "chromium",
-        f"--user-data-dir={profile_dir}",
-        "--incognito",
-        "--proxy-server=socks5://127.0.0.1:9050",
-        "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
-        "--disable-webgl",
-        "--disable-3d-apis",
-        "--disable-reading-from-canvas",
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-        "--disable-background-networking",
-        "--disable-sync",
-        "--Disable-translate",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--window-size=1280,800",
-        url,
-    ]
-    print(f"Launching disposable Burner Chromium (profile: {profile_dir})...", flush=True)
-    print("Closing the browser window will remove this session profile.", flush=True)
-    try:
-        subprocess.run(cmd, check=False)
-    finally:
-        shutil.rmtree(profile_dir, ignore_errors=True)
-        print("Temporary browser profile removed.", flush=True)
+    with tempfile.TemporaryDirectory(prefix="np-burner-chromium-") as profile_dir:
+        cmd = [
+            "chromium",
+            f"--user-data-dir={profile_dir}",
+            "--incognito",
+            "--proxy-server=socks5://127.0.0.1:9050",
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+            "--disable-webgl",
+            "--disable-3d-apis",
+            "--disable-reading-from-canvas",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-translate",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--window-size=1280,800",
+            url,
+        ]
+        print("Launching Chromium with a temporary profile.", flush=True)
+        subprocess.run(cmd, check=True)
 
 
 def parse_action(args):
@@ -465,7 +569,7 @@ def parse_action(args):
     if len(args) == 2 and args[0].lower() == "mode":
         mapping = {"1": "mode1", "2": "mode2", "3": "mode3", "0": "off", "off": "off"}
         return mapping.get(args[1].lower())
-    if args[0].lower() in ("browser", "surf"):
+    if len(args) <= 2 and args[0].lower() in ("browser", "surf"):
         return "browser"
     if len(args) == 1:
         token = args[0].lower()
@@ -484,34 +588,36 @@ def parse_action(args):
 def main():
     action = parse_action(sys.argv[1:])
     if not action:
-        print("Usage:")
-        print("  securenet mode 1    Mode 1: Direct Wi-Fi with a fresh hostname, Wi-Fi MAC, and inbound filtering")
-        print("  securenet mode 2    Mode 2: Homelab WireGuard full-tunnel VPN (requires homelab online)")
-        print("  securenet mode 3    Mode 3: Tor routing for TCP and DNS with Tailscale off")
-        print("  securenet browser   Launch a browser using the local Tor service")
-        print("  securenet off       Remove the client guard and bring down the VPN")
-        print("  securenet status    Show current mode, identity stealth, and firewall counters")
-        print("  securenet test      Run live leak and connectivity verification for the active mode")
-        return 0
+        help_requested = sys.argv[1:] in ([], ["--help"], ["-h"])
+        print("""Usage: securenet COMMAND
+  mode 1         Direct Wi-Fi with a fresh hostname, Wi-Fi MAC, and inbound filtering
+  mode 2         Homelab WireGuard VPN
+  mode 3         Tor routing for TCP and DNS with Tailscale stopped
+  browser [URL]  Verify Mode 3 and launch a browser as the desktop user
+  off            Restore NetworkManager DNS and remove the client guard
+  status         Show active mode, network settings and firewall counters
+  test           Verify connectivity and routing for the active mode""",
+              file=sys.stdout if help_requested else sys.stderr)
+        return 0 if help_requested else 2
     if action == "browser":
         url = sys.argv[2] if len(sys.argv) > 2 else "https://check.torproject.org"
-        launch_burner_browser(url)
+        launch_browser(url)
         return 0
     if os.geteuid() != 0:
         script = str(Path(__file__).resolve())
         os.execvp("sudo", ["sudo", script, *sys.argv[1:]])
-    if action == "mode1":
-        stealth()
-    elif action == "mode2":
-        on()
-    elif action == "mode3":
-        tor()
-    elif action == "off":
-        off(keep_stealth=False)
-    elif action == "status":
-        status()
-    elif action == "test":
-        return 0 if verify() else 1
+    with MODE_LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH if action in ("test", "status") else fcntl.LOCK_EX)
+        if action == "mode1":
+            stealth()
+        elif action in ("mode2", "mode3"):
+            activate_guarded("vpn" if action == "mode2" else "tor")
+        elif action == "off":
+            off()
+        elif action == "status":
+            status()
+        elif action == "test":
+            return 0 if verify() else 1
     return 0
 
 

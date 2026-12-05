@@ -2,10 +2,11 @@
 # Deploy script for WireGuard VPN on Debian/Ubuntu homelab
 # Run from the homelab machine (not the client laptop)
 
-set -e
+set -euo pipefail
+umask 077
 
 if [ "${1:-}" != "--force-legacy" ]; then
-    echo "ERROR: deploy.sh is an obsolete legacy script that overwrites WireGuard keys and writes secrets to /tmp." >&2
+    echo "ERROR: deploy.sh is an obsolete legacy script that overwrites WireGuard keys." >&2
     echo "Use 'sudo python3 tools/configure-server.py' (homelab) or 'sudo python3 tools/configure-client.py' (Kali) instead." >&2
     exit 1
 fi
@@ -30,6 +31,8 @@ grep -q "^net.ipv4.ip_forward" /etc/sysctl.conf \
 
 # --- Detect primary WAN interface ---
 WAN_IFACE=$(ip route show default | head -1 | awk '{print $5}')
+: "${WAN_IFACE:?No default IPv4 uplink found}"
+PUBLIC_IP=$(curl -q -4fsS --max-time 10 https://api.ipify.org)
 echo "Detected WAN interface: $WAN_IFACE"
 
 # --- Generate keys ---
@@ -40,11 +43,10 @@ wg genkey | tee /etc/wireguard/server_private.key | wg pubkey > /etc/wireguard/s
 SERVER_PRIV=$(cat /etc/wireguard/server_private.key)
 SERVER_PUB=$(cat /etc/wireguard/server_public.key)
 
-wg genkey | tee /tmp/client_private.key | wg pubkey > /tmp/client_public.key
-CLIENT_PRIV=$(cat /tmp/client_private.key)
-CLIENT_PUB=$(cat /tmp/client_public.key)
+CLIENT_PRIV=$(wg genkey)
+CLIENT_PUB=$(printf '%s\n' "$CLIENT_PRIV" | wg pubkey)
 
-chmod 600 /etc/wireguard/server_private.key /tmp/client_private.key
+chmod 600 /etc/wireguard/server_private.key
 
 # --- Write server config ---
 cat > /etc/wireguard/wg0.conf <<EOF
@@ -72,7 +74,7 @@ DNS = 1.1.1.1, 8.8.8.8
 
 [Peer]
 PublicKey = $SERVER_PUB
-Endpoint = $(curl -s https://api.ipify.org):51820
+Endpoint = $PUBLIC_IP:51820
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
 EOF
@@ -91,7 +93,7 @@ echo "Server public key: $SERVER_PUB"
 echo "Client config saved to: /opt/net-protect/client/net-protect.conf"
 echo ""
 echo "Port 51820/UDP must be forwarded on your router to this machine's IP."
-echo "Your public IP: $(curl -s https://api.ipify.org)"
+echo "Your public IP: $PUBLIC_IP"
 echo ""
 echo "QR Code for mobile setup:"
 qrencode -t ansiutf8 -l L /opt/net-protect/client/net-protect.conf

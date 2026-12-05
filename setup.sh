@@ -3,6 +3,7 @@
 # Run on the homelab as root: sudo bash setup.sh
 
 set -euo pipefail
+umask 077
 
 if [ "${1:-}" != "--force-legacy" ]; then
     echo "ERROR: setup.sh is an obsolete legacy script that overwrites WireGuard keys and flushes all iptables rules." >&2
@@ -14,10 +15,11 @@ echo "=== Net-Protect Full Hardening Setup ==="
 
 # --- Detect WAN interface ---
 WAN_IFACE=$(ip route show default | head -1 | awk '{print $5}')
+: "${WAN_IFACE:?No default IPv4 uplink found}"
 echo "WAN Interface: $WAN_IFACE"
 
 # --- Get home public IP ---
-PUBLIC_IP=$(curl -s https://api.ipify.org)
+PUBLIC_IP=$(curl -q -4fsS --max-time 10 https://api.ipify.org)
 echo "Public IP: $PUBLIC_IP"
 
 # --- Install packages ---

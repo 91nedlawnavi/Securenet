@@ -4,6 +4,8 @@
 SocksPort 127.0.0.1:9050 IsolateClientAddr IsolateClientProtocol IsolateDestAddr IsolateDestPort
 TransPort 127.0.0.1:9040 IsolateClientAddr IsolateClientProtocol IsolateDestAddr IsolateDestPort
 DNSPort 127.0.0.1:5353
+# The Mode 3 firewall permits IPv4 relay connections.
+ClientUseIPv6 0
 
 # Virtual network for .onion and transparent DNS resolution
 VirtualAddrNetworkIPv4 10.192.0.0/10

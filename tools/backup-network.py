@@ -10,13 +10,15 @@ import subprocess
 if os.geteuid() != 0:
     raise SystemExit("Run this backup with sudo.")
 os.umask(0o077)
-base = Path("/var/backups/net-protect") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+base = Path("/var/backups/net-protect") / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
 base.mkdir(parents=True, mode=0o700)
 base.parent.chmod(0o700)
 checkout = Path(__file__).resolve().parents[1]
 sources = [
     "/etc/resolv.conf", "/run/NetworkManager/resolv.conf", "/run/resolvconf",
     "/etc/NetworkManager/NetworkManager.conf", "/etc/NetworkManager/conf.d",
+    "/etc/NetworkManager/dispatcher.d/pre-up.d/85-net-protect", "/etc/net-protect",
+    "/run/NetworkManager/conf.d/95-net-protect-tor-dns.conf", "/run/net-protect-tor-resolv.conf",
     "/etc/NetworkManager/system-connections", "/etc/wireguard", "/etc/unbound",
     "/etc/tor/torrc", "/etc/sysctl.conf", "/etc/sysctl.d",
     "/etc/systemd/system/wg-quick@wg0.service.d",
@@ -28,7 +30,7 @@ sources = [
     str(checkout / "deploy.sh"), str(checkout / "configs"),
     str(checkout / "securenet"),
 ]
-manifest = {"backup": str(base), "files": [], "absent": []}
+manifest = {"backup": str(base), "files": [], "absent": [], "snapshot_errors": {}}
 for source in sources:
     path = Path(source)
     if not path.exists() and not path.is_symlink():
@@ -58,7 +60,10 @@ for name, command in commands.items():
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=30)
         (base / name).write_text(result.stdout + result.stderr)
-    except OSError as error:
+        if result.returncode:
+            manifest["snapshot_errors"][name] = f"exit {result.returncode}"
+    except (OSError, subprocess.TimeoutExpired) as error:
         (base / name).write_text(str(error))
+        manifest["snapshot_errors"][name] = str(error)
 (base / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 print(base)

@@ -1,53 +1,65 @@
 #!/usr/bin/env python3
 """Stage the audited 3-mode Kali client (Wi-Fi Stealth, Tor Burner, and Homelab VPN)."""
-import configparser
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
+import sys
 import uuid
+
+from network_config import client_profile, resolved_endpoint, write_file
 
 if os.geteuid() != 0:
     raise SystemExit("Run with sudo on Kali.")
 os.umask(0o077)
 base = Path(__file__).resolve().parents[1]
-client_config = base / "client/net-protect.conf"
-
-# Read the local WireGuard profile before modifying system files.
-wireguard = configparser.ConfigParser(interpolation=None)
-try:
-    with client_config.open() as config:
-        wireguard.read_file(config)
-    endpoint = wireguard["Peer"]["Endpoint"]
-    private = wireguard["Interface"]["PrivateKey"]
-    public = (base / "client/server-public.key").read_text().strip()
-except (OSError, configparser.Error, KeyError):
-    raise SystemExit("Provide client/net-protect.conf and client/server-public.key before configuring SecureNet.")
-
+private, public, endpoint = client_profile(base)
 probe_path = base / "probe-result.json"
 egress_ipv4 = None
 if probe_path.exists():
-    result = json.loads(probe_path.read_text())
-    endpoint = result.get("selected_endpoint", endpoint)
-    probe = next((item for item in result.get("endpoints", []) if item.get("endpoint") == endpoint and item.get("https_ok")), None)
-    if probe:
-        egress_ipv4 = probe.get("egress_ipv4")
+    try:
+        result = json.loads(probe_path.read_text())
+        selected = result.get("selected_endpoint")
+        same_profile = (result.get("profile_endpoint") == endpoint and result.get("peer_public_key") == public)
+        if selected and (selected == endpoint or same_profile):
+            for probe in result.get("endpoints", []):
+                if probe.get("endpoint") == selected and all(probe.get(k) is True for k in ("handshake", "dns", "https_ok")):
+                    endpoint, egress_ipv4 = selected, probe.get("egress_ipv4")
+                    break
+    except (ValueError, TypeError, AttributeError):
+        print("Ignoring invalid optional probe results.", file=sys.stderr)
+try:
+    transport, tailnet = resolved_endpoint(endpoint)
+except (ValueError, OSError) as error:
+    raise SystemExit(f"Could not resolve the WireGuard endpoint: {error}") from None
+mtu = 1220 if tailnet else 1380
 
-mtu = 1220 if endpoint.startswith("100.") else 1380
-# 1. Install helper scripts, NetworkManager stealth config, and Tor configuration
+# Preflight the files and binaries before replacing the installed client.
+commands = ["nmcli", "wg", "nft", "tor", "systemctl", "hostnamectl", "ip", "dig", "ping", "curl"]
+missing = [name for name in commands if shutil.which(name) is None]
+if missing:
+    raise SystemExit("Missing client programs: " + ", ".join(missing))
+cli = runpy.run_path(str(base / "securenet"))
+lock = cli["MODE_LOCK"].open("a")
+fcntl.flock(lock, fcntl.LOCK_EX)
+subprocess.run(["tor", "--defaults-torrc", "/usr/share/tor/tor-service-defaults-torrc",
+                "-f", str(base / "configs/torrc"), "--verify-config"], check=True)
+subprocess.run([sys.executable, str(base / "configs/client-guard.py"), "check"], check=True)
 install_targets = [
     (base / "securenet", Path("/usr/local/bin/securenet"), 0o755),
     (base / "configs/client-guard.py", Path("/usr/local/sbin/net-protect-guard"), 0o755),
     (base / "configs/nm-stealth.conf", Path("/etc/NetworkManager/conf.d/95-net-protect-stealth.conf"), 0o644),
     (base / "configs/torrc", Path("/etc/tor/torrc"), 0o644),
 ]
-for source, target, mode in install_targets:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
-    target.chmod(mode)
-    os.chown(target, 0, 0)
+for source, target, permissions in install_targets:
+    write_file(target, source.read_bytes(), permissions)
+mode = cli["guard_mode"]()
+if mode != "off":
+    subprocess.run([str(cli["GUARD"]), mode], check=True)
 
 # 2. Stage or preserve the NetworkManager WireGuard profile (Mode 2)
 profile = Path("/etc/NetworkManager/system-connections/net-protect.nmconnection")
@@ -74,7 +86,7 @@ ip4-auto-default-route=1
 peer-routes=true
 
 [wireguard-peer.{public}]
-endpoint={endpoint}
+endpoint={transport}
 persistent-keepalive=25
 allowed-ips=0.0.0.0/0;
 
@@ -89,79 +101,40 @@ method=manual
 method=disabled
 dns-priority=-1000
 """
-profile.write_text(profile_text)
-profile.chmod(0o600)
+write_file(profile, profile_text, 0o600)
 
 settings = Path("/etc/net-protect/client.json")
 settings.parent.mkdir(mode=0o700, exist_ok=True)
-settings.write_text(
-    json.dumps(
-        {
-            "endpoint": endpoint,
-            "observed_egress_ipv4_at_setup": egress_ipv4,
-            "autoconnect": False,
-            "modes": ["stealth", "vpn", "tor"],
-        },
-        indent=2,
-    )
-    + "\n"
-)
-settings.chmod(0o600)
+client_settings = {
+    "endpoint": endpoint,
+    "uses_tailscale": tailnet,
+    "observed_egress_ipv4_at_setup": egress_ipv4,
+    "autoconnect": False,
+    "modes": ["stealth", "vpn", "tor"],
+}
+write_file(settings, json.dumps(client_settings, indent=2) + "\n", 0o600)
 
 dispatcher = Path("/etc/NetworkManager/dispatcher.d/pre-up.d/85-net-protect")
-dispatcher.write_text(
+write_file(dispatcher,
     '#!/bin/sh\n'
     '# Arm before NetworkManager completes activation; never clear on an unexpected drop.\n'
     '[ "$1" = "net-protect" ] || exit 0\n'
     '[ "$2" = "pre-up" ] || exit 0\n'
-    'exec /usr/local/sbin/net-protect-guard on\n'
+    'exec /usr/local/sbin/net-protect-guard vpn-pre-up\n', 0o755
 )
-dispatcher.chmod(0o755)
 
 dropin = Path("/etc/NetworkManager/conf.d/90-net-protect-dns.conf")
-dropin.write_text("# NetworkManager owns DNS in normal, stealth, and VPN modes.\n[main]\ndns=default\nrc-manager=symlink\n")
-dropin.chmod(0o644)
+write_file(dropin, "[main]\ndns=default\nrc-manager=symlink\n", 0o644)
 
-subprocess.run(["systemctl", "disable", "--now", "wg-quick@wg0"], check=True)
-subprocess.run(["systemctl", "disable", "unbound"], check=True)
-cleanup = subprocess.run(["resolvconf", "-d", "tun.net-protect", "-f"], capture_output=True, text=True)
-if cleanup.returncode and Path("/run/resolvconf/interface/tun.net-protect").exists():
-    raise RuntimeError("Could not remove the orphaned resolver record: " + cleanup.stderr)
+# Retire an old wg-quick client only if its identity matches this profile.
+legacy = Path("/etc/wireguard/wg0.conf")
+if legacy.exists() and re.search(r"(?im)^PrivateKey[ \t]*=[ \t]*" + re.escape(private) + r"[ \t]*$", legacy.read_text()):
+    subprocess.run(["systemctl", "disable", "--now", "wg-quick@wg0"], check=True)
+if Path("/run/resolvconf/interface/tun.net-protect").exists():
+    subprocess.run(["resolvconf", "-d", "tun.net-protect", "-f"], check=True)
 
-subprocess.run(["nmcli", "general", "reload", "conf"], check=True)
-subprocess.run(["nmcli", "general", "reload", "dns-rc"], check=True)
 subprocess.run(["nmcli", "connection", "load", str(profile)], check=True)
-
-# 3. Validate Tor config and restart tor@default.service cleanly
-subprocess.run(
-    ["/usr/bin/tor", "--defaults-torrc", "/usr/share/tor/tor-service-defaults-torrc", "-f", "/etc/tor/torrc", "--RunAsDaemon", "0", "--verify-config"],
-    check=True,
-)
-subprocess.run(["systemctl", "reset-failed", "tor@default.service", "tor.service"], check=False)
+cli["set_resolver"](tor_dns=mode == "tor")
+subprocess.run(["systemctl", "reset-failed", "tor@default.service"], capture_output=True)
 subprocess.run(["systemctl", "restart", "tor@default.service"], check=True)
-
-# 4. Validate all 3 nftables guard modes
-subprocess.run(["/usr/local/sbin/net-protect-guard", "check"], check=True)
-
-if (base / "qrcode.png").exists():
-    (base / "qrcode.png").chmod(0o600)
-if Path("/etc/wireguard/wg0.conf").exists():
-    Path("/etc/wireguard/wg0.conf").chmod(0o600)
-
-client_config.write_text(
-    f"""# Archive/import configuration; use securenet for the managed guard and DNS.
-[Interface]
-Address = 10.42.0.2/32
-PrivateKey = {private}
-DNS = 10.42.0.1
-MTU = {mtu}
-
-[Peer]
-PublicKey = {public}
-Endpoint = {endpoint}
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
-"""
-)
-client_config.chmod(0o600)
-print("Client staged with 3 modes (stealth, tor, vpn); tor@default repaired and active.")
+print("SecureNet client installed. Run 'securenet status' to inspect the active mode.")

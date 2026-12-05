@@ -7,9 +7,12 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import time
+
+from network_config import write_file
 
 if os.geteuid() != 0:
     raise SystemExit("Run with sudo.")
@@ -17,6 +20,10 @@ CHECKOUT = Path(__file__).resolve().parents[1]
 RESULT = CHECKOUT / "validation-result.json"
 unit = "net-protect-validation-" + str(int(time.time()))
 mode_arg = sys.argv[1] if len(sys.argv) > 1 else "tor"
+if len(sys.argv) > 2 or mode_arg not in ("tor", "burner", "ghost", "vpn", "stealth"):
+    raise SystemExit("Usage: validate-client.py [tor|vpn|stealth]")
+client = "/usr/local/bin/securenet"
+guard = "/usr/local/sbin/net-protect-guard"
 results = {"started": datetime.now(timezone.utc).isoformat(), "mode": mode_arg, "checks": {}}
 capture = None
 
@@ -40,37 +47,35 @@ def blocked_count(counter_name="blocked_output"):
 
 
 def trace(extra=(), timeout="10"):
-    return run(["curl", "-4", "--fail", "--silent", "--show-error", "--max-time", timeout, *extra, "--resolve", "one.one.one.one:443:1.1.1.1", "https://one.one.one.one/cdn-cgi/trace"], int(timeout) + 3)
+    return run(["curl", "-q", "-4", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", timeout, *extra, "--resolve", "one.one.one.one:443:1.1.1.1", "https://one.one.one.one/cdn-cgi/trace"], int(timeout) + 3)
 
 
-subprocess.run(["systemd-run", "--unit=" + unit, "--on-active=120s", "/usr/local/bin/securenet", "stealth"], check=True)
+current = run([guard, "mode"])
+original = current.stdout.strip()
+if original not in ("off", "stealth", "vpn", "tor") or (current.returncode and original != "off"):
+    raise SystemExit("Could not determine the original guard mode.")
+routes = json.loads(run(["ip", "-j", "-4", "route", "show", "table", "main", "default"]).stdout)
+uplinks = [r for r in routes if r.get("dev") not in (None, "net-protect", "tailscale0")]
+if not uplinks:
+    raise SystemExit("No IPv4 uplink available for the live validation.")
+uplink = min(uplinks, key=lambda route: route.get("metric", 0))["dev"]
+subprocess.run(["systemd-run", "--unit=" + unit, "--on-active=10min", client, original], check=True)
 try:
     if mode_arg in ("tor", "burner", "ghost"):
-        act = run([str(CHECKOUT / "securenet"), "tor"], 65)
+        act = run([client, "tor"], 240)
         print(act.stdout + act.stderr, flush=True)
-        check("Mode 3 (Tor Burner) activation and bootstrap", act.returncode == 0)
-        dns_lines = run(["nmcli", "-g", "IP4.DNS", "device", "show", "wlan0"]).stdout.splitlines()
-        dns_server = dns_lines[0] if dns_lines else "1.1.1.1"
+        check("Mode 3 activation and verified Tor exit", act.returncode == 0)
         capture = subprocess.Popen(
-            ["tcpdump", "-nn", "-l", "-i", "wlan0", "udp port 53 or tcp port 853 or icmp or ip6"],
+            ["tcpdump", "-nn", "-l", "-Q", "out", "-i", uplink, "udp port 53 or tcp port 853 or icmp or ip6"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         time.sleep(0.5)
-        check("packet capture is running on wlan0", capture.poll() is None)
-        before = blocked_count("blocked_output")
-        icmp_bypass = run(["ping", "-4", "-c", "1", "-W", "2", "1.1.1.1"], 4)
-        check("direct ICMP bypass blocked by Tor guard", icmp_bypass.returncode != 0)
-        udp_bypass = run(["curl", "-4", "--http3-only", "--max-time", "3", "https://1.1.1.1"], 5)
-        check("direct UDP/QUIC bypass blocked by Tor guard", udp_bypass.returncode != 0)
-        check("guard recorded blocked non-Tor outbound attempts", blocked_count("blocked_output") > before)
-        dns_res = run(["dig", "+time=5", "+tries=2", "@" + dns_server, "check.torproject.org", "A"], 12)
-        check("DNS query transparently redirected through Tor DNSPort", dns_res.returncode == 0 and "status: NOERROR" in dns_res.stdout)
-        tor_ip = run(["curl", "-4", "--fail", "--silent", "--show-error", "--max-time", "20", "https://check.torproject.org/api/ip"], 25)
-        tor_data = json.loads(tor_ip.stdout) if tor_ip.returncode == 0 else {}
-        results["tor_exit"] = tor_data
-        check("HTTPS transparently routed through Tor exit node", bool(tor_data.get("IsTor")))
+        check(f"outbound packet capture is running on {uplink}", capture.poll() is None)
+        verified = run([client, "test"], 90)
+        print(verified.stdout + verified.stderr, flush=True)
+        check("Tor DNS, blocked ICMP/UDP and transparent HTTPS pass during capture", verified.returncode == 0)
         capture.send_signal(signal.SIGINT)
         packets, diagnostic = capture.communicate(timeout=5)
         capture = None
@@ -78,39 +83,50 @@ try:
             "matching_packets": len([line for line in packets.splitlines() if line.strip()]),
             "diagnostic": diagnostic.strip(),
         }
-        check("zero plaintext DNS/DoT/ICMP/IPv6 leaked on wlan0 during Tor session", not packets.strip())
-        run([str(CHECKOUT / "securenet"), "stealth"], 30)
-        check("switching to Mode 1 (stealth) restores fast raw internet with inbound shield", run([str(CHECKOUT / "securenet"), "test"], 25).returncode == 0)
+        check("no matching outbound DNS, ICMP or IPv6 on the uplink", not packets.strip())
+        switch = run([client, "stealth"], 90)
+        check("Mode 1 restores direct internet with inbound filtering",
+              switch.returncode == 0 and run([client, "test"], 45).returncode == 0)
     elif mode_arg == "vpn":
-        act = run([str(CHECKOUT / "securenet"), "on"], 65)
+        act = run([client, "on"], 150)
         print(act.stdout + act.stderr, flush=True)
         check("Mode 2 (Homelab VPN) activation and end-to-end checks", act.returncode == 0)
-        dns_lines = run(["nmcli", "-g", "IP4.DNS", "device", "show", "wlan0"]).stdout.splitlines()
-        dns_server = dns_lines[0] if dns_lines else "1.1.1.1"
-        before = blocked_count("blocked_output")
-        direct_dns = run(["dig", "+time=1", "+tries=1", "@" + dns_server, "example.com", "A"], 4)
-        check("physical-network DNS bypass blocked", direct_dns.returncode != 0)
-        direct_https = trace(["--interface", "wlan0"], "3")
-        check("forced physical IPv4 HTTPS bypass blocked", direct_https.returncode != 0)
-        check("guard recorded both blocked attempts", blocked_count("blocked_output") >= before + 2)
+        before = blocked_count()
+        # Bind to the physical device so the test cannot quietly use WireGuard.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns_socket:
+            dns_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, uplink.encode() + b"\0")
+            try:
+                dns_socket.sendto(b"test", ("192.0.2.1", 53))
+            except PermissionError:
+                pass
+        after_dns = blocked_count()
+        check("physical-network DNS blocked by the guard", after_dns > before)
+        direct_https = trace(["--interface", uplink], "3")
+        check("physical HTTPS blocked by the guard", direct_https.returncode != 0 and blocked_count() > after_dns)
     else:
-        act = run([str(CHECKOUT / "securenet"), "stealth"], 35)
+        act = run([client, "stealth"], 90)
         print(act.stdout + act.stderr, flush=True)
-        check("Mode 1 (Wi-Fi Stealth) activation and verification", act.returncode == 0 and run([str(CHECKOUT / "securenet"), "test"], 25).returncode == 0)
+        check("Mode 1 (Wi-Fi Stealth) activation and verification", act.returncode == 0 and run([client, "test"], 45).returncode == 0)
     results["success"] = True
 except Exception as error:
     results["success"] = False
     results["error"] = str(error)
     print("Validation failed:", error, flush=True)
-    run([str(CHECKOUT / "securenet"), "stealth"], 25)
 finally:
     if capture is not None:
         capture.terminate()
         capture.communicate(timeout=5)
-    run(["systemctl", "stop", unit + ".timer"])
+    try:
+        restore = run([client, original], 240)
+        if restore.returncode:
+            raise RuntimeError(restore.stderr.strip() or "restore failed")
+        subprocess.run(["systemctl", "stop", unit + ".timer"], check=True)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        results["success"] = False
+        results["recovery_error"] = str(error)
+        print(f"Could not restore {original}. Recovery timer {unit}.timer is still scheduled.", file=sys.stderr)
     results["finished"] = datetime.now(timezone.utc).isoformat()
-    RESULT.write_text(json.dumps(results, indent=2) + "\n")
-    os.chown(RESULT, int(os.environ.get("SUDO_UID", "1000")), int(os.environ.get("SUDO_GID", "1000")))
-    RESULT.chmod(0o600)
+    write_file(RESULT, json.dumps(results, indent=2) + "\n", 0o600)
+    os.chown(RESULT, int(os.environ.get("SUDO_UID", os.getuid())), int(os.environ.get("SUDO_GID", os.getgid())))
     print("Results:", RESULT, flush=True)
 raise SystemExit(0 if results.get("success") else 1)
