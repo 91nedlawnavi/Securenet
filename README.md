@@ -1,6 +1,8 @@
-# SecureNet
+# Securenet
 
-SecureNet is a Kali Linux command-line tool for switching between direct Wi-Fi, a WireGuard VPN through a Debian homelab, and Tor. It manages client firewall and DNS settings through nftables, NetworkManager, and systemd.
+Securenet is a Kali Linux command-line tool for switching between direct Wi-Fi, a WireGuard VPN through a Debian homelab, and Tor. It manages client firewall and DNS settings through nftables, NetworkManager, and systemd.
+
+Securenet is free and open source under the [MIT License](LICENSE). Bug reports, documentation improvements, and code contributions are welcome. See [Contributing](CONTRIBUTING.md) to get started.
 
 | Command | What it does |
 | --- | --- |
@@ -9,9 +11,9 @@ SecureNet is a Kali Linux command-line tool for switching between direct Wi-Fi, 
 | `securenet mode 3` | Arms the Tor firewall, brings down the homelab VPN, stops Tailscale, and sends eligible IPv4 TCP connections and UDP DNS queries through local Tor. Existing direct internet connections lose access. |
 | `securenet status` | Shows the current mode, service status, system DNS, and available firewall counters. |
 | `securenet test` | Runs live connectivity and routing checks for the active mode. |
-| `securenet off` | Brings down the VPN, removes the SecureNet firewall guard, and restores NetworkManager's resolver. |
+| `securenet off` | Brings down the VPN, removes the Securenet firewall guard, and restores NetworkManager's resolver. |
 
-Mode 1 rotates the Wi-Fi MAC and hostname. Your router may issue a different local IP when Wi-Fi reconnects. Websites still see the public IP your network gives you. SecureNet waits for Wi-Fi to reconnect and checks that the MAC changed before reporting success. Disconnected Wi-Fi profiles pick up MAC randomization on their next connection.
+Mode 1 rotates the Wi-Fi MAC and hostname. Your router may issue a different local IP when Wi-Fi reconnects. Websites still see the public IP your network gives you. Securenet waits for Wi-Fi to reconnect and checks that the MAC changed before reporting success. Disconnected Wi-Fi profiles pick up MAC randomization on their next connection.
 
 Modes 2 and 3 arm the firewall before changing the network. A failed activation leaves the selected guard in place. Use `securenet test` to recheck connectivity or select `securenet mode 1` or `securenet off` to return to a direct connection. Reopen connections after switching modes.
 
@@ -44,4 +46,4 @@ On the installed client, `sudo python3 tools/validate-client.py tor` runs a live
 - [configs/](configs/) contains the client guard and the NetworkManager, Tor, and homelab configuration.
 - [tools/](tools/) contains the provisioning, backup, audit, and validation scripts.
 
-The private Git repository tracks source code and example configuration. Live WireGuard profiles and keys, endpoint probe output, QR codes, and historical audit reports stay in the local checkout. Backups go under `/var/backups/net-protect/`.
+The repository tracks source code and example configuration. Live WireGuard profiles and keys, endpoint probe output, QR codes, and audit reports stay local. Backups go under `/var/backups/net-protect/`.
